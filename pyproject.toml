@@ -1,0 +1,79 @@
+[project]
+name = "agy-remote"
+version = "0.1.0"
+description = "Antigravity 远程客户端的开发机端桥接服务：常驻 agy acp，断线续传"
+readme = "README.md"
+authors = [
+    { name = "pkuyplijing", email = "pkuyplijing@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+agy-remote = "agy_remote:main"
+
+[build-system]
+requires = ["uv_build>=0.11.6,<0.12.0"]
+build-backend = "uv_build"
+
+# 此片段由 bootstrap / sync-project-config 智能合并进项目 pyproject.toml。
+# 已自定义的 index 配置（如内网源 / 私有 mirror）会被保留，模板段以追加方式叠加。
+# 该段决定 uv 拉依赖走的源——在国内默认走清华，避免 pypi.org 直连慢。
+
+[[tool.uv.index]]
+name = "tuna"
+url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+default = true
+
+# 此片段由 bootstrap / sync-project-config 智能合并进项目 pyproject.toml。
+# 已自定义的 [tool.uv] 字段会被保留，模板新增字段追加。
+# python-preference = "only-managed"：强制 uv 只用自己托管的 standalone python、
+# 忽略系统 python。避免系统 python 缺 dev 头文件（Python.h）时含 C 扩展的依赖
+# （如 evdev）编译失败；配合默认 python-downloads=automatic，无满足要求的托管版
+# 时会自动下载一份自带头文件的 standalone python。
+
+[tool.uv]
+python-preference = "only-managed"
+
+# 此片段由 bootstrap / sync-project-config 智能合并进项目 pyproject.toml。
+# 已自定义的字段（如 testpaths / addopts / markers）会被保留，模板段以追加方式叠加。
+# 该段配合 src 布局，让 `uv run pytest` 在 tests/ 下能干净 import src/<pkg>/。
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+# 此片段由 bootstrap / sync-project-config 智能合并进项目 pyproject.toml。
+# 已在项目里手动调整的字段（如 line-length / target-version）会被保留。
+
+[tool.ruff]
+line-length = 100
+# 项目实际 Python 版本由项目 pyproject 的 [project].requires-python 控制，
+# target-version 由 ruff 自动推断；如要显式 pin 取消下行注释。
+# target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "W",    # pycodestyle warnings
+  "F",    # pyflakes
+  "I",    # isort
+  "B",    # flake8-bugbear
+  "UP",   # pyupgrade
+  "C4",   # flake8-comprehensions
+  "SIM",  # flake8-simplify
+]
+ignore = [
+  "E501",  # line too long（由 formatter 处理）
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]

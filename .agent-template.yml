@@ -1,0 +1,9 @@
+# 由 coding-agent-config 管理，非必要请勿手动编辑
+source: git@github.com:pkulijing/claude-code-global.git
+template_commit: e6bbca16d5f39189dd224fdf406e7559fbb7947e
+bootstrap_time: 2026-12-10T16:43:12Z
+stacks:
+  - stack: python-uv
+    path: .
+    skipped: []
+    variants: {}

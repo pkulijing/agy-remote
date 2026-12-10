@@ -6,11 +6,10 @@ Antigravity 的原生 Android 远程客户端，附带开发机端的桥接服�
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/agy_remote/` | 开发机端桥接服务 |
-| `tests/` | 单元与集成测试；`fake_agent.py` 是说最小 ACP 子集的假 agent |
+| `src/agy_remote/` | 开发机端桥接服务（Python） |
+| `tests/` | 桥接服务的单元与集成测试；`fake_agent.py` 是说最小 ACP 子集的假 agent |
+| `android/` | Android 客户端（Kotlin、Jetpack Compose） |
 | `docs/<N>-<主题>/PLAN.md` | 每一轮开发的批准版计划 |
-
-Android 客户端后续单独建目录。
 
 ## 桥接服务
 
@@ -26,7 +25,42 @@ uv run agy-remote serve --host <tailnet-ip> --port 8765 --agy-path /path/to/agy
 - launchd 的 PATH 里没有 `~/.local/bin`，所以常驻时 `--agy-path` 请写绝对路径。
 - 同一时刻只有一个客户端，新连接会顶替旧连接。
 
-## 开发
+## Android 客户端
+
+连接桥接服务，查看会话、发提示词、批准或拒绝权限请求。平板横屏是「左会话列表、右对话」的双栏，竖屏和手机是单栏。
+
+构建需要 JDK 17 和 Android SDK（`compileSdk` 37.2）。环境变量按你的安装位置设置：
+
+```bash
+export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
+export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
+cd android
+./gradlew :app:testDebugUnitTest        # JVM 单元测试
+./gradlew :app:lintDebug
+./gradlew :app:installDebug             # 装到已连接的设备
+./gradlew :app:connectedDebugAndroidTest  # 设备上的组件测试（会在结束后卸载 App）
+```
+
+首次打开填桥接的主机、端口和 token。主机只接受 tailnet 地址（`100.64.0.0/10`）、`*.ts.net` 和 `localhost`；token 用 Android Keystore 加密保存。开发时设备连不到 tailnet，可以用 `adb reverse tcp:<端口> tcp:<端口>` 加本机转发，主机填 `localhost`。
+
+端到端测试连接真实桥接，默认跳过，传参数才运行：
+
+```bash
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=dev.agyremote.app.EndToEndTest \
+  -Pandroid.testInstrumentationRunnerArguments.agyHost=<host> \
+  -Pandroid.testInstrumentationRunnerArguments.agyPort=<port> \
+  -Pandroid.testInstrumentationRunnerArguments.agyToken=<token>
+```
+
+测试夹具 `android/app/src/test/resources/fixtures/` 是从真实桥接抓取并脱敏的 ACP 流量。
+
+### 已知限制
+
+- **桌面端创建的会话看不到历史**。开发机上有两个互相独立的会话仓库：`~/.gemini/antigravity-cli/`（`agy` 与 `agy acp` 使用）和 `~/.gemini/antigravity/`（桌面 App 使用）。`session/list` 会把两边合并列出，但 `session/load` 只在命令行那一侧找，所以桌面会话会报 `Session not found`（`agy acp` 日志：`trajectory … not found in any store`）。App 会自动回退到 `session/resume`：可以续接并继续发指令，只是没有历史，界面上有提示。通过手机新建的会话两者都支持。
+- 把 `--app-data-dir` 指向桌面仓库会因为缺少登录凭据直接失败（`Authentication required`），要继续试需要改动桌面 App 的数据目录，本项目没有这样做。
+
+## 桥接服务开发
 
 ```bash
 uv run pytest        # 测试；桥接的集成测试会连接本机回环端口

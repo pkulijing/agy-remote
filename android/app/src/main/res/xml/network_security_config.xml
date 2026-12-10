@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  桥接服务是 ws://（明文），链路加密由 Tailscale 提供。
+  网络安全配置的 <domain> 不支持 CIDR，无法只放行 100.64.0.0/10，
+  所以这里允许明文，并由 App 代码（HostPolicy）限制只连 tailnet、*.ts.net 与回环地址。
+-->
+<network-security-config>
+    <!--suppress InsecureBaseConfiguration -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

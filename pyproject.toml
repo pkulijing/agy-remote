@@ -7,10 +7,12 @@ authors = [
     { name = "pkuyplijing", email = "pkuyplijing@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "websockets>=17.4",
+]
 
 [project.scripts]
-agy-remote = "agy_remote:main"
+agy-remote = "agy_remote.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.11.6,<0.12.0"]
@@ -42,6 +44,8 @@ python-preference = "only-managed"
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 # 此片段由 bootstrap / sync-project-config 智能合并进项目 pyproject.toml。
 # 已在项目里手动调整的字段（如 line-length / target-version）会被保留。
@@ -74,6 +78,7 @@ indent-style = "space"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
 ]

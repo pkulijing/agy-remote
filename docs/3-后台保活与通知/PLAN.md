@@ -42,4 +42,12 @@ app 切到后台、锁屏后连接仍在；任何会话的 agent 请求权限时
 - `./gradlew test`、`lintDebug`、`connectedDebugAndroidTest` 通过；新增测试先红后绿。
 - 真机：后台收到权限通知并在通知上批准成功；一轮结束通知出现；切网后立刻重连。
 - 如实记录覆盖限制：没有试厂商（Teclast）的杀后台策略；没有数小时级稳定性测试；Doze 的结论以实测为准，做不到的写明。
+
+### 验收结果（Teclast T60Mini，Android 17，Tailscale 直连常驻的开发机 bridge）
+
+- 前台服务以 `remoteMessaging` 类型启动成功（`types=0x200`），不需要退到 `specialUse`。
+- 在 app 里发「创建文件」任务，回桌面：通知栏出现「需要批准」，带「允许 / 拒绝」；点「允许」后开发机上文件被创建（内容正确）；点「拒绝」后文件未创建，审批通知消失，并出现「已完成」通知。
+- `adb shell dumpsys deviceidle force-idle`（deep 状态确认为 IDLE）加息屏，70 秒后，由前一步批准触发的下一个权限请求的通知仍然到达。注意这是强制休眠的模拟，不等于数小时的真实 Doze；平板接着 USB，且未单独确认它是否在电池优化白名单内。
+- 切网：同时关闭 WiFi 与移动数据 20 秒再恢复，约 3 秒内通知栏重新显示「已连接」。但关网期间连接状态仍显示「已连接」（socket 要等 ping 超时才发现断开），所以这次没有证明 `reconnectNow` 在真机上被触发；该路径由 JVM 单测与变异检查覆盖。
+- 实测发现的两个小问题，未修：①前台服务先于通知权限启动时，授权之后常驻通知要等连接状态变化才会出现；②开发机上的 agy 需要访问 Google，若开发机靠代理上网，用 launchd 常驻的 bridge 读不到终端里的代理环境变量，会报 `Authentication required`（见 round 2 的 `service install`，需要把代理环境变量写进 plist）。本次验证改用带代理环境的手动 bridge 完成。
 - 不在本轮范围：开机自启、「一直允许」规则、语音输入、diff 查看器、多主机、FCM。

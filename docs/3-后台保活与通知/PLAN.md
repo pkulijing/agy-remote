@@ -45,6 +45,7 @@ app 切到后台、锁屏后连接仍在；任何会话的 agent 请求权限时
 
 ### 验收结果（Teclast T60Mini，Android 17，Tailscale 直连常驻的开发机 bridge）
 
+- `connectedDebugAndroidTest` 9 项全部通过（第一次因为平板被我息屏、停在锁屏而失败，解锁后重跑通过）；JVM 单测 130 项通过，`lintDebug` 通过。
 - 前台服务以 `remoteMessaging` 类型启动成功（`types=0x200`），不需要退到 `specialUse`。
 - 在 app 里发「创建文件」任务，回桌面：通知栏出现「需要批准」，带「允许 / 拒绝」；点「允许」后开发机上文件被创建（内容正确）；点「拒绝」后文件未创建，审批通知消失，并出现「已完成」通知。
 - `adb shell dumpsys deviceidle force-idle`（deep 状态确认为 IDLE）加息屏，70 秒后，由前一步批准触发的下一个权限请求的通知仍然到达。注意这是强制休眠的模拟，不等于数小时的真实 Doze；平板接着 USB，且未单独确认它是否在电池优化白名单内。

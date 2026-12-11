@@ -22,8 +22,24 @@ uv run agy-remote serve --host <tailnet-ip> --port 8765 --agy-path /path/to/agy
 
 - 只监听你指定的地址，建议填 tailnet IP；绑定 `0.0.0.0` 需要显式加 `--allow-all-interfaces`。
 - token 保存在 `~/.config/agy-remote/token`（权限 0600），不通过命令行参数传递。
-- launchd 的 PATH 里没有 `~/.local/bin`，所以常驻时 `--agy-path` 请写绝对路径。
+- 手动运行时 `--agy-path` 请写绝对路径：launchd 的 PATH 里没有 `~/.local/bin`。
 - 同一时刻只有一个客户端，新连接会顶替旧连接。
+
+### 常驻（macOS launchd）
+
+```bash
+uv tool install git+https://github.com/pkulijing/agy-remote   # 装到开发机，得到固定路径的 agy-remote
+agy-remote service install --host <tailnet-ip> --agy-path /path/to/agy
+agy-remote service status      # 运行中返回 0，否则 1
+agy-remote service uninstall   # 停止并移除；token 保留
+```
+
+- `install` 会写 `~/Library/LaunchAgents/dev.agyremote.bridge.plist` 并启动，日志在 `~/Library/Logs/agy-remote.log`，完成后打印客户端要填的主机、端口和 token。重复执行会覆盖旧配置。
+- 崩溃会自动拉起；启动时 Tailscale 还没就绪导致绑定失败，会每 10 秒重试。
+- 这是 LaunchAgent（用户域）：agy 的登录凭据在你的用户目录里，必须以你的身份运行。所以**重启后要登录桌面才会启动**，需要无人值守的话请开自动登录。
+- 默认端口 8765；`--host` 必填，不会自动探测 tailnet 地址。plist 里只记录 token 文件的路径，不含 token 本身。
+- 只支持 macOS。Linux 的 systemd 没有真机验证过，没有提供。
+- 「重启后登录自启」只依赖 launchd 的 `RunAtLoad`，没有实际重启验证过。
 
 ## Android 客户端
 

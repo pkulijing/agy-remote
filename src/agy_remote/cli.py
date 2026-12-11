@@ -47,6 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
     )
 
+    service = sub.add_parser("service", help="把桥接服务托管给 launchd（仅 macOS）")
+    service_sub = service.add_subparsers(dest="service_command", required=True)
+    install = service_sub.add_parser("install", help="安装并启动（重复执行会覆盖旧配置）")
+    install.add_argument("--host", required=True, help="监听地址，填 tailnet IP")
+    install.add_argument("--port", type=int, default=8765)
+    install.add_argument("--agy-path", default="agy", help="agy 可执行文件；安装时解析为绝对路径")
+    install.add_argument("--allow-all-interfaces", action="store_true")
+    service_sub.add_parser("status", help="查看是否在运行")
+    service_sub.add_parser("uninstall", help="停止并移除（token 保留）")
+
     token = sub.add_parser("token", help="打印访问 token，不存在则生成")
     token.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE)
     return parser
@@ -69,8 +79,42 @@ async def _serve(args: argparse.Namespace) -> None:
         await bridge.stop()
 
 
+def _service_main(args: argparse.Namespace) -> int:
+    from agy_remote.service import LaunchdService, ServiceError
+
+    svc = LaunchdService()
+    try:
+        if args.service_command == "install":
+            info = svc.install(
+                host=args.host,
+                port=args.port,
+                agy_path=args.agy_path,
+                allow_all_interfaces=args.allow_all_interfaces,
+            )
+            print(f"已安装并启动：{info.plist}")
+            print(f"日志：{info.log}")
+            print(f"客户端填写：主机 {args.host}，端口 {args.port}")
+            print(f"token（保存在 {info.token_file}）：{info.token}")
+        elif args.service_command == "uninstall":
+            print("已移除（token 保留）" if svc.uninstall() else "没有安装，无需移除")
+        else:
+            st = svc.status()
+            if not st.loaded:
+                print("未安装或未加载")
+                return 1
+            print(f"运行中（pid {st.pid}）" if st.running else "已加载，但当前没有在运行（见日志）")
+            return 0 if st.running else 1
+    except ServiceError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.command == "service":
+        return _service_main(args)
 
     if args.command == "token":
         print(TokenStore(args.token_file).load_or_create())

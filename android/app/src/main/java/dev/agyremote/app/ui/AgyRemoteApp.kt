@@ -38,6 +38,7 @@ fun AgyRemoteApp(vm: RemoteViewModel) {
                 },
                 onCancel = if (config != null) ({ showSettings = false }) else null,
                 onForget = if (config != null) ({ vm.forget(); showSettings = false }) else null,
+                background = if (config != null) rememberBackgroundStatus() else null,
             )
         } else {
             MainScreen(

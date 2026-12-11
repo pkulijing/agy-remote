@@ -1,70 +1,36 @@
 package dev.agyremote.app
 
-import android.app.Application
-import android.content.Context
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.ViewModel
 import dev.agyremote.app.client.ConnectionConfig
-import dev.agyremote.app.client.OkHttpTransport
-import dev.agyremote.app.data.KeystoreCipher
-import dev.agyremote.app.data.SettingsStore
 import dev.agyremote.app.protocol.PermissionOption
 import dev.agyremote.app.protocol.PermissionRequest
 import dev.agyremote.app.protocol.SessionSummary
-import dev.agyremote.app.session.RemoteController
 import dev.agyremote.app.session.RemoteUiState
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
-class RemoteViewModel(app: Application) : AndroidViewModel(app) {
-    private val store = SettingsStore(app.getSharedPreferences("agy_remote", Context.MODE_PRIVATE), KeystoreCipher())
-    private val controller = RemoteController(OkHttpTransport(), viewModelScope)
+/** 界面用的外观：连接和状态都在进程级的 [RemoteHost] 里，Activity 重建、切后台都不影响。 */
+class RemoteViewModel : ViewModel() {
+    private val controller get() = RemoteHost.controller
 
-    val ui: StateFlow<RemoteUiState> = controller.ui
+    val ui: StateFlow<RemoteUiState> get() = controller.ui
+    val config: StateFlow<ConnectionConfig?> get() = RemoteHost.config
+    val saveError: StateFlow<String?> get() = RemoteHost.saveError
+    val lastCwd: String get() = RemoteHost.lastCwd
 
-    private val _config = MutableStateFlow(store.load())
-    val config: StateFlow<ConnectionConfig?> = _config.asStateFlow()
+    fun saveAndConnect(config: ConnectionConfig): Boolean = RemoteHost.saveAndConnect(config)
 
-    init {
-        _config.value?.let(controller::connect)
-    }
-
-    val lastCwd: String get() = store.lastCwd
-
-    private val _saveError = MutableStateFlow<String?>(null)
-
-    /** 保存连接信息失败的原因（例如设备的 Keystore 不可用）；保存成功后清空。 */
-    val saveError: StateFlow<String?> = _saveError.asStateFlow()
-
-    /** 保存成功并开始连接返回 true；token 无法安全保存时返回 false，不会退而求其次明文落盘。 */
-    fun saveAndConnect(config: ConnectionConfig): Boolean {
-        try {
-            store.save(config)
-        } catch (e: Exception) {
-            _saveError.value = "无法安全保存 token：${e.message ?: e.javaClass.simpleName}"
-            return false
-        }
-        _saveError.value = null
-        _config.value = config
-        controller.connect(config)
-        return true
-    }
-
-    fun forget() {
-        controller.disconnect()
-        store.clear()
-        _config.value = null
-    }
+    fun forget() = RemoteHost.forget()
 
     fun refresh() = controller.refreshSessions()
 
     fun openSession(s: SessionSummary) = controller.openSession(s)
 
+    fun openSessionById(id: String) = controller.openSessionById(id)
+
     fun closeSession() = controller.closeSession()
 
     fun newSession(cwd: String) {
-        store.lastCwd = cwd
+        RemoteHost.saveLastCwd(cwd)
         controller.newSession(cwd)
     }
 
@@ -75,8 +41,4 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     fun answer(req: PermissionRequest, option: PermissionOption) = controller.answerPermission(req, option)
 
     fun clearError() = controller.clearError()
-
-    override fun onCleared() {
-        controller.disconnect()
-    }
 }

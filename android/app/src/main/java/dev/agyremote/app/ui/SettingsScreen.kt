@@ -43,6 +43,7 @@ fun SettingsScreen(
     onCancel: (() -> Unit)?,
     onForget: (() -> Unit)?,
     error: String? = null,
+    background: BackgroundStatus? = null,
 ) {
     var host by rememberSaveable { mutableStateOf(initial?.host.orEmpty()) }
     var port by rememberSaveable { mutableStateOf((initial?.port ?: 8765).toString()) }
@@ -104,6 +105,7 @@ fun SettingsScreen(
                     ) { Text("保存并连接") }
                     if (onCancel != null) OutlinedButton(onClick = onCancel) { Text("取消") }
                 }
+                if (background != null) BackgroundSection(background)
                 if (onForget != null) {
                     TextButton(onClick = onForget) { Text("清除已保存的连接信息", color = MaterialTheme.colorScheme.error) }
                 }

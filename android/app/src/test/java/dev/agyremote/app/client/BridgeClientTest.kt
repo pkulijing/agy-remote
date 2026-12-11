@@ -367,4 +367,73 @@ class BridgeClientTest {
         runCurrent()
         assertEquals(ConnectionState.Failed(FailReason.HostNotAllowed), client.state.value)
     }
+
+    @Test
+    fun reconnectNowSkipsTheBackoffWait() = runTest {
+        val t = FakeTransport()
+        val client = newClient(t)
+        val c = handshake(client, t)
+        c.fail()
+        runCurrent()
+        assertEquals(ConnectionState.Reconnecting(1, 1000), client.state.value)
+
+        client.reconnectNow()
+        runCurrent() // 不推进虚拟时间
+        assertEquals(2, t.connections.size)
+        assertEquals(ConnectionState.Connecting, client.state.value)
+    }
+
+    @Test
+    fun reconnectNowDropsALiveConnectionAndReconnectsAtOnce() = runTest {
+        val t = FakeTransport()
+        val client = newClient(t)
+        val c = handshake(client, t)
+        client.reconnectNow() // 切网后旧 socket 多半已半开，不等 ping 超时
+        runCurrent()
+        assertTrue(c.cancelled)
+        assertEquals(2, t.connections.size)
+        // 新连接按已有游标续传
+        val c2 = t.connections.last()
+        c2.open()
+        runCurrent()
+        assertEquals("e1", (c2.hello()["epoch"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun reconnectNowDoesNothingWhenNotStarted() = runTest {
+        val t = FakeTransport()
+        val client = newClient(t)
+        client.reconnectNow()
+        runCurrent()
+        assertEquals(0, t.connections.size)
+    }
+
+    @Test
+    fun aStaleReconnectRequestDoesNotShortenALaterBackoff() = runTest {
+        val t = FakeTransport()
+        val client = newClient(t)
+        val c = handshake(client, t)
+        client.reconnectNow() // 连接中的这次踢走旧连接
+        runCurrent()
+        t.connections.last().fail()
+        runCurrent()
+        assertEquals(2, t.connections.size, "之后真正的失败仍要走退避")
+        advanceTimeBy(999)
+        runCurrent()
+        assertEquals(2, t.connections.size)
+        advanceTimeBy(2)
+        runCurrent()
+        assertEquals(3, t.connections.size)
+    }
+
+    @Test
+    fun reconnectNowInTheGapBetweenALostConnectionAndTheBackoffStillSkipsTheWait() = runTest {
+        val t = FakeTransport()
+        val client = newClient(t)
+        val c = handshake(client, t)
+        c.fail() // 连接循环还没来得及处理这次失败（状态仍是 Connected）
+        client.reconnectNow()
+        runCurrent()
+        assertEquals(2, t.connections.size, "过渡窗口里的唤醒不能丢，否则要白等整个退避")
+    }
 }

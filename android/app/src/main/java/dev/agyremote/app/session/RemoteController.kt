@@ -12,6 +12,7 @@ import dev.agyremote.app.protocol.PermissionOption
 import dev.agyremote.app.protocol.PermissionRequest
 import dev.agyremote.app.protocol.RpcMessage
 import dev.agyremote.app.protocol.SessionSummary
+import dev.agyremote.app.protocol.SessionUpdate
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -19,7 +20,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -65,7 +69,17 @@ class RemoteController(
     private val _ui = MutableStateFlow(RemoteUiState())
     val ui: StateFlow<RemoteUiState> = _ui.asStateFlow()
 
-    private var client: BridgeClient? = null
+    private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 64)
+
+    /** 需要通知用户的事件；没有订阅者时直接丢弃（app 没有前台服务就不弹通知）。 */
+    val events: SharedFlow<AppEvent> = _events.asSharedFlow()
+
+    /** 不是当前打开会话的、还没答复的权限请求。当前会话的在 [RemoteUiState.chat] 里。 */
+    private val pendingElsewhere = mutableMapOf<String, List<PermissionRequest>>()
+
+    private var pendingOpenId: String? = null
+
+    @Volatile private var client: BridgeClient? = null
     private var connScope: CoroutineScope? = null
     private val initLock = Mutex()
     private val reloadLock = Mutex()
@@ -77,7 +91,10 @@ class RemoteController(
     private var needsReload = false
 
     fun connect(config: ConnectionConfig) {
+        // 冷启动点通知：先记下要打开的会话、之后才连接；重连时 disconnect() 不能把它清掉
+        val wanted = pendingOpenId
         disconnect()
+        pendingOpenId = wanted
         val s = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
         connScope = s
         val c = BridgeClient(config, transport, s)
@@ -101,7 +118,14 @@ class RemoteController(
         client = null
         initializedEpoch = null
         needsReload = false
+        dropAllPending()
+        pendingOpenId = null
         _ui.value = RemoteUiState()
+    }
+
+    /** 网络换了：丢掉当前连接立刻重连（见 [BridgeClient.reconnectNow]）。 */
+    fun reconnectNow() {
+        client?.reconnectNow()
     }
 
     fun refreshSessions() {
@@ -113,7 +137,9 @@ class RemoteController(
         val c = client ?: return
         val generation = ++openGeneration
         needsReload = false
-        _ui.update { it.copy(selected = s, chat = SessionState(), loadingHistory = true, historyUnavailable = false, error = null) }
+        stashSelectedPending()
+        val pending = pendingElsewhere.remove(s.id).orEmpty()
+        _ui.update { it.copy(selected = s, chat = SessionState(pendingPermissions = pending), loadingHistory = true, historyUnavailable = false, error = null) }
         connScope?.launch { guarded(generation) { loadHistory(c, s, generation) } }
     }
 
@@ -121,6 +147,7 @@ class RemoteController(
     fun closeSession() {
         openGeneration++
         needsReload = false
+        stashSelectedPending()
         _ui.update { it.copy(selected = null, chat = SessionState(), loadingHistory = false, historyUnavailable = false) }
     }
 
@@ -135,8 +162,17 @@ class RemoteController(
                 if (generation != openGeneration) return@guarded
                 openGeneration++ // 之后才到的旧会话的完成/失败回调不能再写进这个新会话
                 needsReload = false
+                stashSelectedPending()
+                val created = SessionSummary(id, cwd, null, null)
                 _ui.update {
-                    it.copy(selected = SessionSummary(id, cwd, null, null), chat = SessionState(), loadingHistory = false, historyUnavailable = false)
+                    // 加进列表：之后点这个会话的通知（openSessionById）才找得到它
+                    it.copy(
+                        selected = created,
+                        sessions = listOf(created) + it.sessions.filterNot { s -> s.id == id },
+                        chat = SessionState(),
+                        loadingHistory = false,
+                        historyUnavailable = false,
+                    )
                 }
             }
         }
@@ -168,7 +204,8 @@ class RemoteController(
             try {
                 val result = c.request("session/prompt", Acp.promptParams(session.id, text)) // 一轮可能很久，不设超时
                 val reason = Acp.stopReasonOf(result) ?: "end_turn"
-                ifStillShowing(c, session.id, generation) { _ui.update { it.copy(chat = SessionReducer.onPromptFinished(it.chat, reason)) } }
+                ifStillShowing(c, session.id, generation) { reduceChat { SessionReducer.onPromptFinished(it, reason) } }
+                finishTurn(c, session.id, reason, failed = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ConnectionResetException) {
@@ -177,8 +214,16 @@ class RemoteController(
                 }
             } catch (e: Exception) {
                 ifStillShowing(c, session.id, generation) { _ui.update { it.copy(chat = it.chat.copy(busy = false), error = describe(e)) } }
+                finishTurn(c, session.id, null, failed = true)
             }
         }
+    }
+
+    /** 一轮结束：用户可能早已切走，所以不依赖当前选中；该会话遗留的权限请求随之作废。 */
+    private fun finishTurn(c: BridgeClient, sessionId: String, stopReason: String?, failed: Boolean) {
+        if (client !== c) return
+        pendingElsewhere.remove(sessionId)?.forEach { _events.tryEmit(AppEvent.PermissionResolved(it.rpcId)) }
+        _events.tryEmit(AppEvent.TurnFinished(sessionId, titleOf(sessionId), stopReason, failed))
     }
 
     fun cancel() {
@@ -190,9 +235,9 @@ class RemoteController(
             // 逐张回复并立刻移除：中途断线时，已答复的卡片不会还挂在界面上
             for (p in _ui.value.chat.pendingPermissions) {
                 c.respond(p.rpcId, Acp.permissionCancelled())
-                _ui.update { it.copy(chat = SessionReducer.onPermissionAnswered(it.chat, p.rpcId)) }
+                reduceChat { SessionReducer.onPermissionAnswered(it, p.rpcId) }
             }
-            _ui.update { it.copy(chat = SessionReducer.onPermissionsCancelled(it.chat)) }
+            reduceChat { SessionReducer.onPermissionsCancelled(it) }
         } catch (e: Exception) {
             setError(describe(e))
         }
@@ -202,11 +247,61 @@ class RemoteController(
         val c = client ?: return
         try {
             c.respond(req.rpcId, Acp.permissionResult(option.id))
-            _ui.update { it.copy(chat = SessionReducer.onPermissionAnswered(it.chat, req.rpcId)) }
+            reduceChat { SessionReducer.onPermissionAnswered(it, req.rpcId) }
         } catch (e: Exception) {
             setError(describe(e))
         }
     }
+
+    /**
+     * 在通知上答复权限请求。请求可能属于当前会话，也可能属于早就切走的会话；[rpcKey] 是
+     * `rpcId.toString()`（通知的 extra 里只能放字符串）。找不到（已答复、已作废）返回 false，
+     * 所以重复点击不会重复答复。
+     */
+    fun answerFromNotification(sessionId: String, rpcKey: String, allow: Boolean): Boolean {
+        val c = client ?: return false
+        val inChat = _ui.value.selected?.id == sessionId
+        val req = (if (inChat) _ui.value.chat.pendingPermissions else pendingElsewhere[sessionId].orEmpty())
+            .firstOrNull { it.rpcId.toString() == rpcKey } ?: return false
+        val option = req.options.firstOrNull { it.isAllow == allow } ?: return false
+        return try {
+            c.respond(req.rpcId, Acp.permissionResult(option.id))
+            if (inChat) {
+                reduceChat { SessionReducer.onPermissionAnswered(it, req.rpcId) }
+            } else {
+                val rest = pendingElsewhere[sessionId].orEmpty().filterNot { it.rpcId == req.rpcId }
+                if (rest.isEmpty()) pendingElsewhere.remove(sessionId) else pendingElsewhere[sessionId] = rest
+                _events.tryEmit(AppEvent.PermissionResolved(req.rpcId))
+            }
+            true
+        } catch (e: Exception) {
+            setError(describe(e))
+            false
+        }
+    }
+
+    /** 这个权限请求是否仍未答复。通知上答复没发出去（断线）时据此保留通知。 */
+    fun hasPending(sessionId: String, rpcKey: String): Boolean {
+        val list = if (_ui.value.selected?.id == sessionId) _ui.value.chat.pendingPermissions else pendingElsewhere[sessionId].orEmpty()
+        return list.any { it.rpcId.toString() == rpcKey }
+    }
+
+    /**
+     * 点通知进入对应会话。冷启动时列表还没拉到：先记下来，列表第一次到达后再打开；
+     * 列表到了仍找不到就放弃，不留着等下一次刷新突然跳转。
+     */
+    fun openSessionById(id: String) {
+        val known = _ui.value.sessions.firstOrNull { it.id == id }
+        if (known != null) {
+            openSession(known)
+        } else if (_ui.value.sessions.isEmpty()) {
+            pendingOpenId = id
+        }
+    }
+
+    /** 所有还没答复的权限请求（当前会话的和其他会话的），app 回到后台时据此补发通知。 */
+    fun pendingPermissions(): List<PermissionRequest> =
+        _ui.value.chat.pendingPermissions + pendingElsewhere.values.flatten()
 
     fun clearError() = _ui.update { it.copy(error = null) }
 
@@ -220,6 +315,7 @@ class RemoteController(
 
     /** 同步部分：立刻让界面反映「旧 agent 的对话已经失效」，之后的重建在协程里做。 */
     private fun onResyncFrame(s: CoroutineScope, c: BridgeClient, epoch: String) {
+        dropAllPending() // agent 重启了，旧进程里的权限请求都已作废
         if (_ui.value.selected != null) {
             needsReload = true
             openGeneration++
@@ -274,7 +370,13 @@ class RemoteController(
         try {
             val result = rpc(c, "session/list", JsonObject(emptyMap())) as? JsonObject
             val sessions = result?.let(Acp::parseSessionList).orEmpty().sortedByDescending { it.updatedAt }
-            if (ticket == listRequests) _ui.update { it.copy(sessions = sessions) }
+            if (ticket == listRequests) {
+                _ui.update { it.copy(sessions = sessions) }
+                pendingOpenId?.let { id ->
+                    pendingOpenId = null
+                    sessions.firstOrNull { it.id == id }?.let(::openSession)
+                }
+            }
         } finally {
             if (ticket == listRequests) _ui.update { it.copy(sessionsLoading = false) }
         }
@@ -307,20 +409,65 @@ class RemoteController(
     }
 
     private fun onIncoming(m: RpcMessage) {
-        val selectedId = _ui.value.selected?.id ?: return
+        val selectedId = _ui.value.selected?.id
         when (m) {
             is RpcMessage.Notification -> {
                 if (m.method != "session/update") return
                 val (sessionId, update) = Acp.parseUpdate(m.params) ?: return
-                if (sessionId == selectedId) _ui.update { it.copy(chat = SessionReducer.onUpdate(it.chat, update)) }
+                if (sessionId == selectedId) {
+                    reduceChat { SessionReducer.onUpdate(it, update) }
+                } else if (update is SessionUpdate.ToolCall && update.status != null && update.status != "pending") {
+                    // 别的会话里这个工具已经有结论（别处答复了）：对应的挂起请求作废
+                    dropPendingElsewhere(sessionId) { it.toolCall.id == update.id }
+                }
             }
             is RpcMessage.Request -> {
                 val req = Acp.parsePermissionRequest(m) ?: return
-                if (req.sessionId == selectedId) _ui.update { it.copy(chat = SessionReducer.onPermissionRequest(it.chat, req)) }
+                if (req.sessionId == selectedId) {
+                    reduceChat { SessionReducer.onPermissionRequest(it, req) }
+                } else {
+                    pendingElsewhere[req.sessionId] =
+                        pendingElsewhere[req.sessionId].orEmpty().filterNot { it.rpcId == req.rpcId } + req
+                }
+                _events.tryEmit(AppEvent.PermissionAsked(req, titleOf(req.sessionId)))
             }
             is RpcMessage.Response -> Unit
         }
     }
+
+    /** 改当前对话，并把因此消失的权限请求报成「已有结论」，让对应通知撤掉。 */
+    private fun reduceChat(f: (SessionState) -> SessionState) {
+        val before = _ui.value.chat.pendingPermissions
+        _ui.update { it.copy(chat = f(it.chat)) }
+        val after = _ui.value.chat.pendingPermissions
+        before.filter { b -> after.none { it.rpcId == b.rpcId } }
+            .forEach { _events.tryEmit(AppEvent.PermissionResolved(it.rpcId)) }
+    }
+
+    /** 离开当前会话时，它还没答复的权限请求转存，之后还能在通知或重新打开时批准。 */
+    private fun stashSelectedPending() {
+        val state = _ui.value
+        val id = state.selected?.id ?: return
+        if (state.chat.pendingPermissions.isNotEmpty()) pendingElsewhere[id] = state.chat.pendingPermissions
+    }
+
+    private fun dropPendingElsewhere(sessionId: String, predicate: (PermissionRequest) -> Boolean) {
+        val all = pendingElsewhere[sessionId] ?: return
+        val (gone, kept) = all.partition(predicate)
+        if (kept.isEmpty()) pendingElsewhere.remove(sessionId) else pendingElsewhere[sessionId] = kept
+        gone.forEach { _events.tryEmit(AppEvent.PermissionResolved(it.rpcId)) }
+    }
+
+    private fun dropAllPending() {
+        val all = pendingElsewhere.values.flatten() + _ui.value.chat.pendingPermissions
+        pendingElsewhere.clear()
+        all.forEach { _events.tryEmit(AppEvent.PermissionResolved(it.rpcId)) }
+    }
+
+    fun sessionTitle(sessionId: String): String? = titleOf(sessionId)
+
+    private fun titleOf(sessionId: String): String? =
+        _ui.value.sessions.firstOrNull { it.id == sessionId }?.title
 
     /**
      * [generation] 不为空时，只有它仍是最新一次打开会话的代际才报错：

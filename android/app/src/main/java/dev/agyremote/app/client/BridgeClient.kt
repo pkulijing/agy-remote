@@ -13,7 +13,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -103,7 +102,13 @@ class BridgeClient(
     private val nextId = AtomicLong(1)
 
     @Volatile private var conn: Transport.Connection? = null
-    private var job: Job? = null
+
+    /** 当前这一轮连接循环的事件通道，供 [reconnectNow] 注入 Kick。 */
+    @Volatile private var currentEvents: Channel<Ev>? = null
+
+    /** 退避等待期间被 [reconnectNow] 唤醒。CONFLATED：只关心「有没有」，不累积。 */
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var job: Job? = null
 
     // 以下两个游标只在连接循环协程里读写
     private var lastSeq: Long = 0
@@ -117,6 +122,9 @@ class BridgeClient(
         data class Closed(val code: Int) : Ev
 
         data object Failure : Ev
+
+        /** [BridgeClient.reconnectNow]：丢掉当前连接，立刻重连。 */
+        data object Kick : Ev
     }
 
     @Synchronized
@@ -137,6 +145,19 @@ class BridgeClient(
         conn = null
         _state.value = ConnectionState.Disconnected
         failPending("disconnected")
+    }
+
+    /**
+     * 网络变了：不等退避、不等 ping 超时，丢掉当前连接立刻重连。没有在运行（未 [connect]、
+     * 已 [disconnect]、终态失败）时什么也不做。
+     */
+    fun reconnectNow() {
+        if (job?.isActive != true) return
+        // 两路都发：处在退避等待时唤醒它；连接还活着（或刚断、循环还没处理）时踢掉它。
+        // 过渡窗口里 currentEvents 可能刚被清掉，所以唤醒信号不能以「当前是不是 Reconnecting」为条件，
+        // 多出来的信号会在下一轮循环开头被丢弃，不会缩短之后真正失败的退避。
+        wake.trySend(Unit)
+        currentEvents?.trySend(Ev.Kick)
     }
 
     suspend fun request(method: String, params: JsonObject): JsonElement {
@@ -174,6 +195,8 @@ class BridgeClient(
         while (true) {
             _state.value = ConnectionState.Connecting
             val events = Channel<Ev>(Channel.UNLIMITED)
+            currentEvents = events
+            wake.tryReceive() // 丢掉上一次等待期间遗留的信号
             val c = try {
                 transport.open(
                 config.url,
@@ -207,6 +230,7 @@ class BridgeClient(
 
             var welcomed = false
             var terminal: FailReason? = null
+            var kicked = false
             try {
                 loop@ while (true) {
                     val ev = if (welcomed) {
@@ -230,12 +254,17 @@ class BridgeClient(
                             break@loop
                         }
                         Ev.Failure -> break@loop
+                        Ev.Kick -> {
+                            kicked = true
+                            break@loop
+                        }
                     }
                 }
             } finally {
                 // 被取消（disconnect、所属 scope 结束）时也要丢掉 socket，否则正在建立的连接会一直泄漏到建连超时
                 c.cancel()
                 if (conn === c) conn = null
+                currentEvents = null
                 events.close()
             }
 
@@ -244,10 +273,11 @@ class BridgeClient(
                 failPending("connection failed: $terminal")
                 return
             }
+            if (kicked) continue // 主动换连接：不算失败，也不退避
             failures++
             val wait = backoff.next()
             _state.value = ConnectionState.Reconnecting(failures, wait)
-            delay(wait)
+            withTimeoutOrNull(wait) { wake.receive() }
         }
     }
 

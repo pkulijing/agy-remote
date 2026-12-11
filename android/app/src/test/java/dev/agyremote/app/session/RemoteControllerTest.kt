@@ -15,6 +15,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -76,6 +79,30 @@ private class ScriptedBridge(transport: FakeTransport) {
         }
     }
 
+    /** 让 agent 为指定会话发一个权限请求（取抓包里的请求帧，换掉 id 和 sessionId）。 */
+    fun emitPermissionRequest(sessionId: String, id: String) {
+        val req = promptFrames.first { RpcMessage.classify(it) is RpcMessage.Request }
+        val params = req["params"]!!.jsonObject
+        // 工具调用 id 也换掉：抓包的历史里同一个 id 已经是 completed，会把这个挂起请求当成已有结论
+        val toolCall = JsonObject(params["toolCall"]!!.jsonObject + ("toolCallId" to JsonPrimitive("tool-$id")))
+        val newParams = JsonObject(params + ("sessionId" to JsonPrimitive(sessionId)) + ("toolCall" to toolCall))
+        emit(JsonObject(req + ("id" to JsonPrimitive(id)) + ("params" to newParams)))
+    }
+
+    /** 一轮正停在权限请求上：这时的会话历史里，该工具调用还没有完成的记录。 */
+    private fun inFlightPermission() = afterPermission != null
+
+    private val inFlightToolId: String? = promptFrames.firstOrNull { RpcMessage.classify(it) is RpcMessage.Request }
+        ?.get("params")?.jsonObject?.get("toolCall")?.jsonObject?.get("toolCallId")?.let { (it as JsonPrimitive).content }
+
+    private fun JsonObject.touchesTool(id: String?): Boolean =
+        id != null && ((this["params"] as? JsonObject)?.get("update") as? JsonObject)?.get("toolCallId")?.let { (it as? JsonPrimitive)?.content } == id
+
+    private fun JsonObject.withSessionId(sid: String): JsonObject {
+        val params = this["params"] as? JsonObject ?: return this
+        return JsonObject(this + ("params" to JsonObject(params + ("sessionId" to JsonPrimitive(sid)))))
+    }
+
     fun emit(msg: JsonObject) = conn.receive("""{"seq":${++seq},"msg":$msg}""")
 
     private fun respond(id: JsonElement, result: JsonElement) =
@@ -133,7 +160,9 @@ private class ScriptedBridge(transport: FakeTransport) {
                     if (failure != null) {
                         fail(id!!, failure)
                     } else {
-                        loadReplay.forEach(::emit)
+                        // 抓包里的历史属于 EDIT_SESSION；真实桥接只会回放被加载的那个会话，所以按请求的会话改写
+                        loadReplay.filterNot { inFlightPermission() && it.touchesTool(inFlightToolId) }
+                            .forEach { emit(it.withSessionId(sid)) }
                         respond(id!!, buildJsonObject { })
                     }
                 }
@@ -179,6 +208,15 @@ class RemoteControllerTest {
         r.c.openSession(r.c.ui.value.sessions.first { it.id == EDIT_SESSION })
         runCurrent()
     }
+
+    private fun TestScope.collectEvents(c: RemoteController): MutableList<AppEvent> {
+        val got = mutableListOf<AppEvent>()
+        backgroundScope.launch(StandardTestDispatcher(testScheduler)) { c.events.toList(got) }
+        runCurrent()
+        return got
+    }
+
+    private fun Rig.otherSession() = c.ui.value.sessions.first { it.id != EDIT_SESSION }
 
     private fun resyncFrame(epoch: String) =
         """{"resync_required":{"reason":"agent_restarted","epoch":"$epoch","head":0}}"""
@@ -601,5 +639,223 @@ class RemoteControllerTest {
         r.bridge.completePromptNow()
         runCurrent()
         assertEquals(before, r.c.ui.value.chat.lastStopReason, "旧的一轮结束不能写进重新打开的会话")
+    }
+
+    @Test
+    fun permissionRequestForAnotherSessionIsAnnouncedKeptAndShownWhenThatSessionIsOpened() = runTest {
+        val r = opened()
+        val events = collectEvents(r.c)
+        val other = r.otherSession()
+        r.bridge.emitPermissionRequest(other.id, "p9")
+        runCurrent()
+
+        val asked = events.filterIsInstance<AppEvent.PermissionAsked>().single()
+        assertEquals(other.id, asked.request.sessionId)
+        assertEquals(other.title, asked.sessionTitle)
+        assertTrue(r.c.ui.value.chat.pendingPermissions.isEmpty(), "不是当前会话，不能出现在当前对话里")
+
+        r.c.openSession(other)
+        runCurrent()
+        assertEquals(listOf(JsonPrimitive("p9")), r.c.ui.value.chat.pendingPermissions.map { it.rpcId })
+    }
+
+    @Test
+    fun pendingPermissionSurvivesSwitchingAwayFromItsSession() = runTest {
+        val r = opened()
+        r.c.send("edit notes.txt")
+        runCurrent()
+        assertEquals(1, r.c.ui.value.chat.pendingPermissions.size)
+        r.c.openSession(r.otherSession())
+        runCurrent()
+        assertTrue(r.c.ui.value.chat.pendingPermissions.isEmpty())
+
+        r.c.openSession(r.c.ui.value.sessions.first { it.id == EDIT_SESSION })
+        runCurrent()
+        assertEquals(1, r.c.ui.value.chat.pendingPermissions.size, "切回去应当还能批准")
+    }
+
+    @Test
+    fun answeringFromANotificationRepliesOnceAndResolvesTheRequest() = runTest {
+        val r = opened()
+        val events = collectEvents(r.c)
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val perm = r.c.ui.value.chat.pendingPermissions.single()
+        r.c.openSession(r.otherSession()) // 用户已经离开这个会话
+        runCurrent()
+
+        assertTrue(r.c.answerFromNotification(EDIT_SESSION, perm.rpcId.toString(), allow = true))
+        runCurrent()
+        assertEquals(JsonPrimitive("1") to "allow", r.bridge.answers.single())
+        assertEquals(1, events.count { it is AppEvent.PermissionResolved && it.rpcId == perm.rpcId })
+
+        // 通知被重复点击、或同时在界面里答复：不能再答复一次
+        assertFalse(r.c.answerFromNotification(EDIT_SESSION, perm.rpcId.toString(), allow = false))
+        assertEquals(1, r.bridge.answers.size)
+    }
+
+    @Test
+    fun denyingFromANotificationPicksTheRejectOption() = runTest {
+        val r = opened()
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val perm = r.c.ui.value.chat.pendingPermissions.single()
+        assertTrue(r.c.answerFromNotification(EDIT_SESSION, perm.rpcId.toString(), allow = false))
+        runCurrent()
+        assertEquals(JsonPrimitive("1") to "deny", r.bridge.answers.single())
+        assertTrue(r.c.ui.value.chat.pendingPermissions.isEmpty(), "当前会话里的卡片也要同步消失")
+    }
+
+    @Test
+    fun answeringInTheAppResolvesTheNotification() = runTest {
+        val r = opened()
+        val events = collectEvents(r.c)
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val perm = r.c.ui.value.chat.pendingPermissions.single()
+        r.c.answerPermission(perm, perm.options.first { it.isAllow })
+        runCurrent()
+        assertEquals(1, events.count { it is AppEvent.PermissionResolved && it.rpcId == perm.rpcId })
+    }
+
+    @Test
+    fun finishingATurnIsAnnouncedEvenIfTheUserHasLeftThatSession() = runTest {
+        val r = opened()
+        val events = collectEvents(r.c)
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val perm = r.c.ui.value.chat.pendingPermissions.single()
+        r.c.openSession(r.otherSession())
+        runCurrent()
+        r.c.answerFromNotification(EDIT_SESSION, perm.rpcId.toString(), allow = true)
+        runCurrent()
+
+        val done = events.filterIsInstance<AppEvent.TurnFinished>().single()
+        assertEquals(EDIT_SESSION, done.sessionId)
+        assertEquals("end_turn", done.stopReason)
+        assertFalse(done.failed)
+    }
+
+    @Test
+    fun resyncDropsEveryPendingPermissionBecauseTheAgentRestarted() = runTest {
+        val r = opened()
+        val events = collectEvents(r.c)
+        val other = r.otherSession()
+        r.bridge.emitPermissionRequest(other.id, "p9")
+        runCurrent()
+        r.bridge.epoch = "e2"
+        r.bridge.conn.receive(resyncFrame("e2"))
+        runCurrent()
+        assertFalse(r.c.answerFromNotification(other.id, JsonPrimitive("p9").toString(), allow = true))
+        assertEquals(1, events.count { it is AppEvent.PermissionResolved && it.rpcId == JsonPrimitive("p9") })
+    }
+
+    @Test
+    fun anAnsweredToolOutsideTheOpenSessionDropsItsPendingRequest() = runTest {
+        val r = opened()
+        val other = r.otherSession()
+        r.bridge.emitPermissionRequest(other.id, "p9")
+        runCurrent()
+        // 别处批准了：该工具调用的状态离开 pending
+        val toolId = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"${other.id}","update":{"sessionUpdate":"tool_call_update","toolCallId":"__TOOL__","status":"completed"}}}""",
+        )
+        val perm = run {
+            r.c.openSession(other)
+            runCurrent()
+            r.c.ui.value.chat.pendingPermissions.single()
+        }
+        r.c.closeSession()
+        runCurrent()
+        val update = toolId.toString().replace("__TOOL__", perm.toolCall.id)
+        r.bridge.emit(Json.parseToJsonElement(update).jsonObject)
+        runCurrent()
+        assertFalse(r.c.answerFromNotification(other.id, JsonPrimitive("p9").toString(), allow = true))
+    }
+
+    @Test
+    fun pendingPermissionsListsEveryUnansweredRequestAcrossSessions() = runTest {
+        val r = opened()
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val other = r.otherSession()
+        r.bridge.emitPermissionRequest(other.id, "p9")
+        runCurrent()
+        val all = r.c.pendingPermissions()
+        assertEquals(setOf(JsonPrimitive("1"), JsonPrimitive("p9")), all.map { it.rpcId }.toSet())
+    }
+
+    @Test
+    fun openingASessionFromANotificationBeforeTheListLoadsWaitsForTheList() = runTest {
+        val r = rig()
+        r.c.connect(config)
+        r.c.openSessionById(EDIT_SESSION) // 冷启动：连接还没握手、列表还是空的
+        runCurrent()
+        assertEquals(EDIT_SESSION, r.c.ui.value.selected?.id)
+        assertIs<ChatItem.UserMessage>(r.c.ui.value.chat.items.first())
+    }
+
+    @Test
+    fun openingAnUnknownSessionFromANotificationDoesNotLeaveItPendingForever() = runTest {
+        val r = connected()
+        r.c.openSessionById("nope")
+        runCurrent()
+        assertNull(r.c.ui.value.selected)
+        r.c.refreshSessions() // 之后列表刷新也不会突然打开它
+        runCurrent()
+        assertNull(r.c.ui.value.selected)
+    }
+
+    @Test
+    fun answeringFromANotificationWhileDisconnectedKeepsTheRequestPending() = runTest {
+        val r = opened()
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val perm = r.c.ui.value.chat.pendingPermissions.single()
+        r.c.openSession(r.otherSession())
+        runCurrent()
+        r.bridge.conn.fail() // 网络瞬断，正在重连
+        runCurrent()
+
+        assertFalse(r.c.answerFromNotification(EDIT_SESSION, perm.rpcId.toString(), allow = true))
+        // 没发出去：请求必须还在，通知才不能撤
+        assertTrue(r.c.hasPending(EDIT_SESSION, perm.rpcId.toString()))
+        assertEquals(0, r.bridge.answers.size)
+    }
+
+    @Test
+    fun hasPendingIsFalseOnceAnsweredOrUnknown() = runTest {
+        val r = opened()
+        r.c.send("edit notes.txt")
+        runCurrent()
+        val perm = r.c.ui.value.chat.pendingPermissions.single()
+        assertTrue(r.c.hasPending(EDIT_SESSION, perm.rpcId.toString()))
+        r.c.answerFromNotification(EDIT_SESSION, perm.rpcId.toString(), allow = true)
+        runCurrent()
+        assertFalse(r.c.hasPending(EDIT_SESSION, perm.rpcId.toString()))
+        assertFalse(r.c.hasPending("nope", "\"x\""))
+    }
+
+    @Test
+    fun aNewlyCreatedSessionAppearsInTheListSoItsNotificationsCanOpenIt() = runTest {
+        val r = connected()
+        r.c.newSession("/tmp/agy-m0")
+        runCurrent()
+        assertEquals("new-session-1", r.c.ui.value.selected?.id)
+        assertTrue(r.c.ui.value.sessions.any { it.id == "new-session-1" })
+        r.c.openSession(r.otherSession())
+        runCurrent()
+        r.c.openSessionById("new-session-1")
+        runCurrent()
+        assertEquals("new-session-1", r.c.ui.value.selected?.id)
+    }
+
+    @Test
+    fun aSessionRequestedBeforeConnectingIsOpenedOnceTheListArrives() = runTest {
+        val r = rig()
+        r.c.openSessionById(EDIT_SESSION) // 冷启动：Activity 先处理通知 intent，之后才连接
+        r.c.connect(config)
+        runCurrent()
+        assertEquals(EDIT_SESSION, r.c.ui.value.selected?.id)
     }
 }

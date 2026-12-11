@@ -11,7 +11,7 @@
 
 - 验证设备：Teclast T60Mini 平板，Android 17（API 37），arm64，1600×2560、420dpi，折算竖屏约 609dp 宽、横屏约 976dp 宽，横屏适合双栏，竖屏单栏。
 - 这台 Mac 起初没有 JDK 和 Android SDK，只有 `adb`；`dl.google.com`、`maven.google.com`、Gradle、Maven Central 都能直连，不需要镜像。
-- 平板没有 Tailscale，连不到开发机的 tailnet 地址。开发阶段用 `ssh -L` 加 `adb reverse` 把开发机上的桥接端口转给平板的 `localhost`；真实场景的验证要在平板装 Tailscale 后进行。
+- 平板起初没有 Tailscale，开发初期用 `ssh -L` 加 `adb reverse` 把桥接端口转给平板的 `localhost`；后来平板装了 Tailscale，端到端与断网测试都直连开发机的 tailnet 地址。
 - 桥接线协议见 `src/agy_remote/bridge.py` 顶部：`hello` / `welcome` / `{seq, msg}` / `resync_required`。
 - Android 网络安全配置的 `<domain>` 只接受主机名和单个 IP，官方文档没有 CIDR，所以不能用它限制到 `100.64.0.0/10`。
 
@@ -48,5 +48,5 @@
 - 平板上端到端：连开发机上的真实桥接（Tailscale 直连），新建会话、发提示词、批准一次权限请求、一轮结束，开发机上真的生成了文件；打开手机新建的已有会话能看到历史。
 - 如实记录覆盖限制：
   - 真实 `agy` 只在手动端到端里验证，自动化测试用夹具和假服务。
-  - **真实网络切换下的断线重连没有在设备上验证**（需要短暂关闭平板网络，未获许可）；重连、补发、退避由 JVM 单测和真实 OkHttp WebSocket 测试覆盖。
+  - 真实网络切换只做过一次粗略验证：用 adb 同时关闭平板 WiFi 与移动数据约 50 秒再恢复，App 自动重连并重新拉到会话列表；断网期间的界面状态没有截图留证，没有覆盖「断线时有 turn 在执行」。重连、补发、退避的细节由 JVM 单测和真实 OkHttp WebSocket 测试覆盖。
   - 桌面端创建的会话看不到历史（见关键决策 10）；`resume` 回退的真机界面效果由用户在平板上确认，逻辑由单测覆盖。

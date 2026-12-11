@@ -355,4 +355,16 @@ class BridgeClientTest {
         assertEquals("ws://[::1]:8765", ConnectionConfig("::1", 8765, "t").url)
         assertEquals("ws://localhost:18766", ConnectionConfig("localhost", 18766, "t").url)
     }
+
+    @Test
+    fun transportRefusingTheUrlFailsTheConnectionInsteadOfCrashing() = runTest {
+        val t = object : Transport {
+            override fun open(url: String, listener: Transport.Listener): Transport.Connection =
+                throw IllegalArgumentException("Invalid URL host")
+        }
+        val client = BridgeClient(config, t, backgroundScope, Backoff(1000, 8000))
+        client.connect()
+        runCurrent()
+        assertEquals(ConnectionState.Failed(FailReason.HostNotAllowed), client.state.value)
+    }
 }

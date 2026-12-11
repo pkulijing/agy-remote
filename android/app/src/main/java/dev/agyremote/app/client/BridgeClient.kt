@@ -8,6 +8,7 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -173,7 +174,8 @@ class BridgeClient(
         while (true) {
             _state.value = ConnectionState.Connecting
             val events = Channel<Ev>(Channel.UNLIMITED)
-            val c = transport.open(
+            val c = try {
+                transport.open(
                 config.url,
                 object : Transport.Listener {
                     override fun onOpen() {
@@ -192,7 +194,15 @@ class BridgeClient(
                         events.trySend(Ev.Failure)
                     }
                 },
-            )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 地址能通过 HostPolicy 但传输层不接受（例如非法主机名）：当作终态，不能让协程崩掉整个 app
+                _state.value = ConnectionState.Failed(FailReason.HostNotAllowed)
+                failPending("connection failed: invalid address")
+                return
+            }
             conn = c
 
             var welcomed = false
@@ -225,7 +235,7 @@ class BridgeClient(
             } finally {
                 // 被取消（disconnect、所属 scope 结束）时也要丢掉 socket，否则正在建立的连接会一直泄漏到建连超时
                 c.cancel()
-                conn = null
+                if (conn === c) conn = null
                 events.close()
             }
 

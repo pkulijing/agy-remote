@@ -68,6 +68,7 @@ class RemoteController(
     private var client: BridgeClient? = null
     private var connScope: CoroutineScope? = null
     private val initLock = Mutex()
+    private val reloadLock = Mutex()
     private var initializedEpoch: String? = null
     private var openGeneration = 0
     private var listRequests = 0
@@ -127,11 +128,12 @@ class RemoteController(
         val c = client ?: return
         val generation = openGeneration
         connScope?.launch {
-            guarded {
+            guarded(generation) {
                 val result = rpc(c, "session/new", Acp.sessionNewParams(cwd)) as? JsonObject
                 val id = (result?.get("sessionId") as? JsonPrimitive)?.content ?: error("session/new returned no sessionId")
                 // 等待期间用户又打开了别的会话（或返回了列表）：不能抢走他的选择
                 if (generation != openGeneration) return@guarded
+                openGeneration++ // 之后才到的旧会话的完成/失败回调不能再写进这个新会话
                 needsReload = false
                 _ui.update {
                     it.copy(selected = SessionSummary(id, cwd, null, null), chat = SessionState(), loadingHistory = false, historyUnavailable = false)
@@ -153,22 +155,28 @@ class RemoteController(
         if (state.chat.busy) return
         if (state.loadingHistory || needsReload) {
             setError("正在恢复会话，请稍候")
+            // 上一次重建失败、连接却还在：不会有别的流程来重试了，这里顺手补做
+            if (!state.loadingHistory) {
+                val epoch = state.connection.epoch
+                s.launch { guarded { ensureInitialized(c, epoch); reloadSelected(c) } }
+            }
             return
         }
+        val generation = openGeneration
         _ui.update { it.copy(chat = SessionReducer.onPromptStarted(it.chat, text), error = null) }
         s.launch {
             try {
                 val result = c.request("session/prompt", Acp.promptParams(session.id, text)) // 一轮可能很久，不设超时
                 val reason = Acp.stopReasonOf(result) ?: "end_turn"
-                ifStillShowing(c, session.id) { _ui.update { it.copy(chat = SessionReducer.onPromptFinished(it.chat, reason)) } }
+                ifStillShowing(c, session.id, generation) { _ui.update { it.copy(chat = SessionReducer.onPromptFinished(it.chat, reason)) } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ConnectionResetException) {
-                ifStillShowing(c, session.id) {
+                ifStillShowing(c, session.id, generation) {
                     _ui.update { it.copy(chat = it.chat.copy(busy = false), error = "这一轮被中断了（agent 已重启或连接被重置）") }
                 }
             } catch (e: Exception) {
-                ifStillShowing(c, session.id) { _ui.update { it.copy(chat = it.chat.copy(busy = false), error = describe(e)) } }
+                ifStillShowing(c, session.id, generation) { _ui.update { it.copy(chat = it.chat.copy(busy = false), error = describe(e)) } }
             }
         }
     }
@@ -179,7 +187,11 @@ class RemoteController(
         try {
             c.notify("session/cancel", Acp.cancelParams(session.id))
             // ACP：取消一轮时，挂起的权限请求要以 cancelled 作答，agent 才不会一直等
-            _ui.value.chat.pendingPermissions.forEach { c.respond(it.rpcId, Acp.permissionCancelled()) }
+            // 逐张回复并立刻移除：中途断线时，已答复的卡片不会还挂在界面上
+            for (p in _ui.value.chat.pendingPermissions) {
+                c.respond(p.rpcId, Acp.permissionCancelled())
+                _ui.update { it.copy(chat = SessionReducer.onPermissionAnswered(it.chat, p.rpcId)) }
+            }
             _ui.update { it.copy(chat = SessionReducer.onPermissionsCancelled(it.chat)) }
         } catch (e: Exception) {
             setError(describe(e))
@@ -213,22 +225,35 @@ class RemoteController(
             openGeneration++
             _ui.update { it.copy(chat = SessionState(), loadingHistory = true, historyUnavailable = false) }
         }
-        s.launch { onResync(c, epoch) }
+        val generation = openGeneration
+        s.launch { onResync(c, epoch, generation) }
     }
 
-    private suspend fun onResync(c: BridgeClient, epoch: String) = guarded {
+    private suspend fun onResync(c: BridgeClient, epoch: String, generation: Int) = guarded {
         // agent 重启了：先重新初始化，再重建正在看的会话
-        ensureInitialized(c, epoch)
-        loadSessions(c)
+        var started = false
+        try {
+            ensureInitialized(c, epoch)
+            loadSessions(c)
+            started = true
+        } finally {
+            // 还没轮到重建就失败了：onResyncFrame 打开的加载态没人会关，这里关掉；needsReload 保留，之后重连或发送时补做
+            if (!started && generation == openGeneration) _ui.update { it.copy(loadingHistory = false) }
+        }
         reloadSelected(c)
     }
 
-    private suspend fun reloadSelected(c: BridgeClient) {
+    /**
+     * 握手后的补做与 resync 都可能要求重建当前会话，两条路径同时到达时只做一次：
+     * 串行执行，后到的发现 [needsReload] 已被前一次清掉就直接返回。
+     */
+    private suspend fun reloadSelected(c: BridgeClient) = reloadLock.withLock {
         val selected = _ui.value.selected
         if (selected == null) {
             needsReload = false
-            return
+            return@withLock
         }
+        if (!needsReload) return@withLock
         val generation = ++openGeneration
         _ui.update { it.copy(chat = SessionState(), loadingHistory = true, historyUnavailable = false) }
         loadHistory(c, selected, generation)
@@ -277,8 +302,8 @@ class RemoteController(
     private suspend fun rpc(c: BridgeClient, method: String, params: JsonObject): JsonElement =
         withTimeoutOrNull(RPC_TIMEOUT_MS) { c.request(method, params) } ?: throw RequestTimeoutException(method)
 
-    private inline fun ifStillShowing(c: BridgeClient, sessionId: String, block: () -> Unit) {
-        if (client === c && _ui.value.selected?.id == sessionId) block()
+    private inline fun ifStillShowing(c: BridgeClient, sessionId: String, generation: Int, block: () -> Unit) {
+        if (client === c && generation == openGeneration && _ui.value.selected?.id == sessionId) block()
     }
 
     private fun onIncoming(m: RpcMessage) {

@@ -44,6 +44,9 @@ private class ScriptedBridge(transport: FakeTransport) {
     /** 这些会话的 session/load 会返回指定错误。真实情况：桌面端会话 load 报 Session not found，只能 resume。 */
     val loadErrors = mutableMapOf<String, String>()
 
+    /** 下一次握手后紧跟一个 resync_required（该 epoch），模拟 events_lost 这类「同一个 agent、事件被挤掉」的重连。 */
+    var resyncOnNextHello: String? = null
+
     /** 这些方法的响应先扣住，调用 [releaseHeld] 才依次放行（模拟慢响应、丢失的响应）。 */
     val heldMethods = mutableSetOf<String>()
     private val held = mutableListOf<() -> Unit>()
@@ -102,6 +105,10 @@ private class ScriptedBridge(transport: FakeTransport) {
         val o = Json.parseToJsonElement(text).jsonObject
         if (o.containsKey("hello")) {
             conn.receive("""{"welcome":{"epoch":"$epoch","head":$seq}}""")
+            resyncOnNextHello?.let {
+                resyncOnNextHello = null
+                conn.receive("""{"resync_required":{"reason":"events_lost","epoch":"$it","head":$seq}}""")
+            }
             return
         }
         val method = (o["method"] as? JsonPrimitive)?.content
@@ -541,5 +548,58 @@ class RemoteControllerTest {
         assertNotNull(Acp.permissionResult("allow"))
         r.c.answerPermission(perm, perm.options.first { !it.isAllow })
         assertTrue(r.c.ui.value.chat.pendingPermissions.isEmpty())
+    }
+
+    @Test
+    fun eventsLostResyncAfterReconnectReloadsTheSessionOnlyOnce() = runTest {
+        val r = opened()
+        assertEquals(1, r.bridge.loads.size)
+        r.bridge.resyncOnNextHello = "e1"
+        r.bridge.conn.fail()
+        runCurrent()
+        advanceTimeBy(1000)
+        runCurrent()
+        assertEquals(2, r.bridge.loads.size, "握手与 resync 同时要求重建，也只能 session/load 一次")
+        assertFalse(r.c.ui.value.loadingHistory)
+        val users = r.c.ui.value.chat.items.filterIsInstance<ChatItem.UserMessage>()
+        assertEquals(users.distinct().size, users.size, "历史不能被回放两遍")
+    }
+
+    @Test
+    fun failedResyncDoesNotLeaveTheSpinnerOrSendingStuck() = runTest {
+        val r = opened()
+        r.bridge.heldMethods += "initialize"
+        r.bridge.epoch = "e2"
+        r.bridge.conn.receive(resyncFrame("e2"))
+        runCurrent()
+        advanceTimeBy(RemoteController.RPC_TIMEOUT_MS + 1) // initialize 响应丢了
+        runCurrent()
+        assertFalse(r.c.ui.value.loadingHistory, "重建失败后不能一直转圈")
+
+        // 连接还在，用户再发消息：应当顺手重试重建，而不是永远被拒绝
+        r.bridge.heldMethods.clear()
+        r.c.send("retry")
+        runCurrent()
+        assertEquals(2, r.bridge.loads.size)
+        assertFalse(r.c.ui.value.loadingHistory)
+        r.c.send("edit notes.txt")
+        runCurrent()
+        assertTrue(r.bridge.methods.contains("session/prompt"))
+    }
+
+    @Test
+    fun anOldPromptCompletingAfterReopeningTheSameSessionDoesNotTouchTheNewChat() = runTest {
+        val r = opened()
+        r.c.send("edit notes.txt")
+        runCurrent()
+        assertTrue(r.c.ui.value.chat.busy)
+        val session = r.c.ui.value.selected!!
+        r.c.closeSession()
+        r.c.openSession(session)
+        runCurrent()
+        val before = r.c.ui.value.chat.lastStopReason
+        r.bridge.completePromptNow()
+        runCurrent()
+        assertEquals(before, r.c.ui.value.chat.lastStopReason, "旧的一轮结束不能写进重新打开的会话")
     }
 }

@@ -56,4 +56,14 @@ class HostPolicyTest {
     fun trimsWhitespace() {
         assertTrue(HostPolicy.isAllowed("  100.100.34.127 "))
     }
+
+    @Test
+    fun tsNetNamesMustBeValidDnsLabels() {
+        // OkHttp 会拒绝这些名字并抛 IllegalArgumentException
+        for (h in listOf("a..ts.net", "-a.ts.net", "a-.ts.net", "a_b.ts.net", "a b.ts.net", "${"x".repeat(64)}.ts.net")) {
+            assertFalse(HostPolicy.isAllowed(h), h)
+        }
+        assertTrue(HostPolicy.isAllowed("a.b-c.ts.net"))
+        assertTrue(HostPolicy.isAllowed("${"x".repeat(63)}.ts.net"))
+    }
 }

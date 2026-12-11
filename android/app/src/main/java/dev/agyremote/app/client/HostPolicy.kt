@@ -14,8 +14,12 @@ object HostPolicy {
         parseIpv4(host)?.let { (a, b, _, _) -> return a == 127 || (a == 100 && b in 64..127) }
         if (host.endsWith(".ts.net")) {
             val label = host.removeSuffix(".ts.net")
-            return label.isNotEmpty() && label.all { it.isLetterOrDigit() || it == '-' || it == '.' } &&
-                !label.startsWith(".") && !label.endsWith(".")
+            // 按 DNS 标签规则校验：每段 1..63 个字符，只含 ASCII 字母数字与连字符，且不以连字符开头或结尾。
+            // 宽松放行会让 OkHttp 在建连时抛异常。
+            return label.split('.').all { l ->
+                l.length in 1..63 && l.all { it in 'a'..'z' || it in '0'..'9' || it == '-' } &&
+                    !l.startsWith("-") && !l.endsWith("-")
+            }
         }
         return false
     }

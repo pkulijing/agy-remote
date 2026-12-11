@@ -13,14 +13,20 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from agy_remote.token_store import TokenStore
 
 LABEL = "dev.agyremote.bridge"
 THROTTLE_SECONDS = 10
+
+# agy 是 Go 程序，读这些环境变量走代理；launchd 起的进程不继承终端里的环境
+PROXY_URL_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+PROXY_ENV_KEYS = (*PROXY_URL_KEYS, "NO_PROXY")
+PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 # 旧进程收到 SIGTERM 后最多要 5 秒才关完 agy 子进程，launchd 自己的强杀超时是 20 秒
 UNLOAD_POLLS = 100
 UNLOAD_POLL_SECONDS = 0.2
@@ -38,6 +44,7 @@ class InstallInfo:
     log: Path
     token_file: Path
     token: str
+    proxy_vars: int = 0
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,7 @@ def build_plist(
     log_path: Path,
     allow_all_interfaces: bool,
     working_dir: Path,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     # 只写 token 文件的路径，不写 token 本身：plist 对同机其他进程可读
     args = [
@@ -71,7 +79,7 @@ def build_plist(
     ]  # fmt: skip
     if allow_all_interfaces:
         args.append("--allow-all-interfaces")
-    return {
+    plist = {
         "Label": LABEL,
         "ProgramArguments": args,
         "WorkingDirectory": str(working_dir),
@@ -82,6 +90,42 @@ def build_plist(
         "StandardOutPath": str(log_path),
         "StandardErrorPath": str(log_path),
     }
+    if env:
+        plist["EnvironmentVariables"] = dict(env)
+    return plist
+
+
+def validate_proxy(url: str) -> str:
+    u = url.strip()
+    try:
+        parts = urlsplit(u)
+        host, _port = parts.hostname, parts.port  # port 越界会在这里抛 ValueError
+    except ValueError:
+        # 报错里不带 URL：它可能含用户名密码
+        raise ServiceError(
+            "invalid proxy: URL 格式不对（端口需在 1–65535 内，IPv6 主机要加方括号）"
+        ) from None
+    if parts.scheme not in PROXY_SCHEMES or not host or any(c.isspace() for c in u):
+        raise ServiceError(
+            "invalid proxy: 需要 http://、https://、socks5://、socks5h:// 开头并带主机名，"
+            "例如 http://localhost:7897"
+        )
+    return u
+
+
+def resolve_proxy_env(proxy: str | None, environ: Mapping[str, str]) -> dict[str, str]:
+    """常驻进程要用的代理环境变量。显式 proxy 优先；否则继承安装时环境里已有的（忽略空值）。"""
+    env: dict[str, str] = {}
+    for key in PROXY_ENV_KEYS:
+        for name in (key, key.lower()):
+            value = environ.get(name, "").strip()
+            if value:
+                env[name] = value
+    if proxy is not None:
+        url = validate_proxy(proxy)
+        for key in PROXY_URL_KEYS:
+            env[key] = env[key.lower()] = url
+    return env
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -96,12 +140,14 @@ class LaunchdService:
         home: Path | None = None,
         platform: str = sys.platform,
         sleep: Callable[[float], None] = time.sleep,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
         self._run = run
         self._uid = os.getuid() if uid is None else uid
         self._home = Path.home() if home is None else Path(home)
         self._platform = platform
         self._sleep = sleep
+        self._environ = os.environ if environ is None else environ
 
     @property
     def plist_path(self) -> Path:
@@ -132,6 +178,7 @@ class LaunchdService:
         port: int,
         agy_path: str,
         allow_all_interfaces: bool = False,
+        proxy: str | None = None,
     ) -> InstallInfo:
         from agy_remote.cli import is_unspecified_address  # 延迟导入：cli 也会导入本模块
 
@@ -145,6 +192,7 @@ class LaunchdService:
         if not 1 <= port <= 65535:
             raise ServiceError(f"invalid port {port}: 需要 1–65535")
         agy = self._resolve_agy(agy_path)
+        env = resolve_proxy_env(proxy, self._environ)
 
         token = TokenStore(self.token_file).load_or_create()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -157,10 +205,11 @@ class LaunchdService:
             log_path=self.log_path,
             allow_all_interfaces=allow_all_interfaces,
             working_dir=self._home,
+            env=env,
         )
         self.plist_path.parent.mkdir(parents=True, exist_ok=True)
         previous = self.plist_path.read_bytes() if self.plist_path.exists() else None
-        self.plist_path.write_bytes(plistlib.dumps(plist))
+        self._write_plist(plistlib.dumps(plist), private=bool(env))
 
         # 重复安装：先卸掉旧的（没装过时 bootout 会失败，忽略）
         self._run(["launchctl", "bootout", self._target])
@@ -172,14 +221,26 @@ class LaunchdService:
                 f"launchctl bootstrap 失败（{result.returncode}）："
                 f"{(result.stderr or result.stdout).strip()}"
             )
-        return InstallInfo(self.plist_path, self.log_path, self.token_file, token)
+        return InstallInfo(self.plist_path, self.log_path, self.token_file, token, len(env))
+
+    def _write_plist(self, data: bytes, *, private: bool) -> None:
+        """代理 URL 可能带用户名密码：含代理变量的 plist 在写入任何内容之前就已经是 0600。"""
+        mode = 0o600 if private else 0o644
+        fd = os.open(self.plist_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            os.fchmod(fd, mode)  # 文件已存在时 O_CREAT 的 mode 不生效，要显式设
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
 
     def _rollback(self, previous: bytes | None) -> None:
         """安装失败：不能留下下次登录会被自启的新 plist；重装失败则把旧配置恢复并尽量拉回来。"""
         if previous is None:
             self.plist_path.unlink(missing_ok=True)
             return
-        self.plist_path.write_bytes(previous)
+        self._write_plist(previous, private=b"EnvironmentVariables" in previous)
         self._run(["launchctl", "bootstrap", f"gui/{self._uid}", str(self.plist_path)])
 
     def _wait_until_unloaded(self) -> None:

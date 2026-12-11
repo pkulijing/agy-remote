@@ -1,3 +1,4 @@
+import os
 import plistlib
 import stat
 import subprocess
@@ -44,8 +45,22 @@ def home(tmp_path):
     return h
 
 
-def make_service(home, fake, platform="darwin"):
-    return LaunchdService(run=fake, uid=501, home=home, platform=platform, sleep=lambda _s: None)
+def make_service(home, fake, platform="darwin", environ=None):
+    # 环境显式注入：不能继承运行测试的机器上的代理变量
+    return LaunchdService(
+        run=fake,
+        uid=501,
+        home=home,
+        platform=platform,
+        sleep=lambda _s: None,
+        environ={} if environ is None else environ,
+    )
+
+
+def plist_of(home):
+    return plistlib.loads(
+        (home / "Library" / "LaunchAgents" / f"{service.LABEL}.plist").read_bytes()
+    )
 
 
 def install(svc, agy, **kw):
@@ -370,3 +385,138 @@ def test_cli_service_install_requires_host(capsys):
 
 def test_service_module_uses_the_current_interpreter():
     assert service.current_python() == sys.executable
+
+
+# ---- 代理环境变量 ----
+
+
+def test_plist_has_no_environment_section_without_proxy(tmp_path):
+    d = build_plist(
+        python="/p", host="127.0.0.1", port=1, agy_path="/a",
+        token_file=tmp_path / "t", log_path=tmp_path / "l",
+        allow_all_interfaces=False, working_dir=tmp_path,
+    )  # fmt: skip
+    assert "EnvironmentVariables" not in d
+
+
+def test_install_without_any_proxy_writes_no_environment_and_keeps_the_plist_readable(home, agy):
+    info = install(make_service(home, FakeLaunchctl()), agy)
+    assert "EnvironmentVariables" not in plist_of(home)
+    assert info.proxy_vars == 0
+    assert stat.S_IMODE(info.plist.stat().st_mode) == 0o644
+
+
+def test_explicit_proxy_sets_every_variant_agy_may_read(home, agy):
+    install(make_service(home, FakeLaunchctl()), agy, proxy="http://localhost:7897")
+    env = plist_of(home)["EnvironmentVariables"]
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        assert env[key] == "http://localhost:7897", key
+
+
+def test_install_inherits_proxy_variables_from_the_installing_environment(home, agy):
+    environ = {
+        "HTTPS_PROXY": "http://localhost:7897",
+        "no_proxy": "localhost,127.0.0.1",
+        "PATH": "/usr/bin",
+        "SECRET_TOKEN": "must-not-leak",
+    }
+    info = install(make_service(home, FakeLaunchctl(), environ=environ), agy)
+    env = plist_of(home)["EnvironmentVariables"]
+    assert env == {"HTTPS_PROXY": "http://localhost:7897", "no_proxy": "localhost,127.0.0.1"}
+    assert info.proxy_vars == 2
+
+
+def test_explicit_proxy_wins_over_the_environment_but_keeps_no_proxy(home, agy):
+    environ = {"HTTPS_PROXY": "http://old:1", "NO_PROXY": "localhost"}
+    install(
+        make_service(home, FakeLaunchctl(), environ=environ), agy, proxy="socks5://127.0.0.1:1080"
+    )
+    env = plist_of(home)["EnvironmentVariables"]
+    assert env["HTTPS_PROXY"] == "socks5://127.0.0.1:1080"
+    assert env["NO_PROXY"] == "localhost"
+
+
+def test_empty_proxy_variables_in_the_environment_are_ignored(home, agy):
+    install(make_service(home, FakeLaunchctl(), environ={"HTTPS_PROXY": "", "ALL_PROXY": " "}), agy)
+    assert "EnvironmentVariables" not in plist_of(home)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "localhost:7897",
+        "ftp://localhost:21",
+        "http://",
+        "http://host with space:1",
+        "http://h:99999",
+        "not a url",
+    ],
+)
+def test_invalid_explicit_proxy_is_rejected_before_touching_anything(home, agy, bad):
+    fake = FakeLaunchctl()
+    with pytest.raises(ServiceError, match="proxy"):
+        install(make_service(home, fake), agy, proxy=bad)
+    assert fake.calls == []
+    assert not (home / "Library").exists()
+
+
+def test_a_plist_with_proxy_is_owner_only_because_the_url_may_carry_credentials(home, agy):
+    info = install(
+        make_service(home, FakeLaunchctl()), agy, proxy="http://user:pw@proxy.local:8080"
+    )
+    assert stat.S_IMODE(info.plist.stat().st_mode) == 0o600
+
+
+def test_reinstall_without_proxy_after_one_with_proxy_restores_a_readable_plist(home, agy):
+    svc = make_service(home, FakeLaunchctl())
+    install(svc, agy, proxy="http://localhost:7897")
+    info = install(svc, agy)
+    assert "EnvironmentVariables" not in plist_of(home)
+    assert stat.S_IMODE(info.plist.stat().st_mode) == 0o644
+
+
+def test_cli_accepts_a_proxy_option():
+    a = build_parser().parse_args(
+        ["service", "install", "--host", "100.1.2.3", "--proxy", "http://x:1"]
+    )
+    assert a.proxy == "http://x:1"
+    assert build_parser().parse_args(["service", "install", "--host", "100.1.2.3"]).proxy is None
+
+
+def test_proxy_validation_errors_never_echo_the_url_because_it_may_carry_credentials(home, agy):
+    for bad in ("http://user:pw@host:99999", "user:pw@host:80", "ftp://user:pw@host"):
+        with pytest.raises(ServiceError) as e:
+            install(make_service(home, FakeLaunchctl()), agy, proxy=bad)
+        assert "pw" not in str(e.value), bad
+
+
+def test_a_proxy_plist_is_never_world_readable_even_for_an_instant(home, agy, monkeypatch):
+    """含凭据的内容写入之前，文件权限就必须已经是 0600（不能先 0644 写入再 chmod）。"""
+    seen = []
+    real_write = os.write
+
+    def spying_write(fd, data):
+        seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", spying_write)
+    install(make_service(home, FakeLaunchctl()), agy, proxy="http://user:pw@proxy.local:8080")
+    assert seen and all(mode == 0o600 for mode in seen), seen
+
+
+def test_proxy_plist_over_an_existing_readable_plist_is_tightened_before_the_new_content(
+    home, agy, monkeypatch
+):
+    svc = make_service(home, FakeLaunchctl())
+    install(svc, agy)  # 先装一个 0644 的无代理版本
+    seen = []
+    real_write = os.write
+
+    def spying_write(fd, data):
+        seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", spying_write)
+    install(svc, agy, proxy="http://user:pw@proxy.local:8080")
+    assert seen and all(mode == 0o600 for mode in seen), seen

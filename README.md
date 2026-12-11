@@ -37,6 +37,7 @@ agy-remote service uninstall   # 停止并移除；token 保留
 - `install` 会写 `~/Library/LaunchAgents/dev.agyremote.bridge.plist` 并启动，日志在 `~/Library/Logs/agy-remote.log`，完成后打印客户端要填的主机、端口和 token。重复执行会覆盖旧配置。
 - 崩溃会自动拉起；启动时 Tailscale 还没就绪导致绑定失败，会每 10 秒重试。
 - 这是 LaunchAgent（用户域）：agy 的登录凭据在你的用户目录里，必须以你的身份运行。所以**重启后要登录桌面才会启动**，需要无人值守的话请开自动登录。
+- **靠代理上网的机器**：launchd 起的进程不继承终端里的 `HTTPS_PROXY` 等环境变量，`agy` 会因访问不到 Google 而报 `Authentication required`。`install` 会把代理写进 plist：给 `--proxy http://localhost:7897`（支持 `http`、`https`、`socks5`、`socks5h`），或在已设置了 `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY` 的终端里直接运行（会继承）。通过 ssh 非交互执行时环境里没有代理，需要显式 `--proxy`。带代理的 plist 权限是 0600（代理 URL 可能含用户名密码），安装输出不回显代理地址；改代理就重新 `install`。
 - 默认端口 8765；`--host` 必填，不会自动探测 tailnet 地址。plist 里只记录 token 文件的路径，不含 token 本身。
 - 只支持 macOS。Linux 的 systemd 没有真机验证过，没有提供。
 - 「重启后登录自启」只依赖 launchd 的 `RunAtLoad`，没有实际重启验证过。

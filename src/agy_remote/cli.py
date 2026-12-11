@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--port", type=int, default=8765)
     install.add_argument("--agy-path", default="agy", help="agy 可执行文件；安装时解析为绝对路径")
     install.add_argument("--allow-all-interfaces", action="store_true")
+    install.add_argument(
+        "--proxy",
+        help="常驻进程访问外网用的代理 URL（如 http://localhost:7897）；"
+        "不给则继承当前环境里的 HTTP(S)_PROXY / ALL_PROXY / NO_PROXY",
+    )
     service_sub.add_parser("status", help="查看是否在运行")
     service_sub.add_parser("uninstall", help="停止并移除（token 保留）")
 
@@ -90,9 +95,12 @@ def _service_main(args: argparse.Namespace) -> int:
                 port=args.port,
                 agy_path=args.agy_path,
                 allow_all_interfaces=args.allow_all_interfaces,
+                proxy=args.proxy,
             )
             print(f"已安装并启动：{info.plist}")
             print(f"日志：{info.log}")
+            if info.proxy_vars:
+                print(f"已写入 {info.proxy_vars} 个代理环境变量（plist 权限 0600，不在此回显）")
             print(f"客户端填写：主机 {args.host}，端口 {args.port}")
             print(f"token（保存在 {info.token_file}）：{info.token}")
         elif args.service_command == "uninstall":

@@ -38,7 +38,10 @@
   color: "FBCA04"
   description: "一般小功能 / 偶发问题 / 触发面窄"
 
-# ---------- area ----------（请按本项目实际模块改）
-- name: "area:placeholder"
+# ---------- area ----------
+- name: "area:bridge"
   color: "BFD4F2"
-  description: "请按本项目实际模块替换此条 area: 标签"
+  description: "开发机上的桥接服务（Python）"
+- name: "area:android"
+  color: "C5DEF5"
+  description: "安卓客户端"

@@ -1,5 +1,7 @@
 [project]
 name = "agy-remote"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 version = "0.1.0"
 description = "Antigravity 远程客户端的开发机端桥接服务：常驻 agy acp，断线续传"
 readme = "README.md"
